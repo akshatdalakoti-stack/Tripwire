@@ -337,3 +337,67 @@ def test_retry_after_parses_header_and_text():
     # An unrelated error has no hint.
     exc = FakeExc(message="internal server error")
     assert _retry_after(exc) is None
+
+
+def test_sliding_window_limiter_with_many_waiters():
+    """Queued callers must each get their own slot, not all be released together."""
+    import random as _random
+    from app.utils.gemini_client import SlidingWindowLimiter
+
+    def worst_window(limit, arrivals, window=60.0):
+        lim = SlidingWindowLimiter(limit, window)
+        sends = []
+        for t in arrivals:
+            lim._next_wait(t)
+            sends.append(lim._deadlines[-1])  # the reserved instant itself, no float round-trip
+        sends.sort()
+        return max(sum(1 for x in sends[i:] if x < s + window) for i, s in enumerate(sends))
+
+    # 20 requests in a 3-second burst against 5/min: at most 5 in any minute.
+    assert worst_window(5, [i * 0.15 for i in range(20)]) == 5
+    # 5 requests 1 s apart against 2/min: sends at 0, 1, 60, 61, 120.
+    lim = SlidingWindowLimiter(2, 60.0)
+    assert [t + lim._next_wait(t) for t in range(5)] == [0, 1, 60, 61, 120]
+    # Random arrival patterns never exceed the limit.
+    rng = _random.Random(1)
+    for _ in range(200):
+        limit = rng.randint(1, 6)
+        arrivals = sorted(rng.uniform(0, 200) for _ in range(rng.randint(2, 30)))
+        assert worst_window(limit, arrivals) <= limit
+
+
+def test_retries_are_paced(monkeypatch):
+    """A 429 retry is a new request to Google, so it must go through the limiter too."""
+    from app.config import settings
+    from app.utils import gemini_client
+
+    acquired = []
+
+    class CountingPace:
+        async def acquire(self):
+            acquired.append(1)
+
+    async def fake_get_pace():
+        return CountingPace()
+
+    class RateLimited(Exception):
+        code = 429
+
+    calls = []
+
+    async def flaky_call(model, prompt, json_mode, temperature):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RateLimited("please retry in 0.01s")
+        return "ok"
+
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(settings, "MOCK_LLM", False)
+    monkeypatch.setattr(settings, "LLM_MAX_RETRIES", 2)
+    monkeypatch.setattr(gemini_client, "_get_pace", fake_get_pace)
+    monkeypatch.setattr(gemini_client, "_call_model", flaky_call)
+    monkeypatch.setattr(gemini_client.asyncio, "sleep", no_sleep)
+    assert run(gemini_client.generate_text("hi")) == "ok"
+    assert len(calls) == 2 and len(acquired) == 2

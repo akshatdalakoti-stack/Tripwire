@@ -39,28 +39,35 @@ MAX_SINGLE_PACE_WAIT_S = 60.0
 class SlidingWindowLimiter:
     """Allow at most `limit` admits in any rolling `window_s`-second window.
 
-    Reserves a real send instant for each request: if the window already holds
-    `limit` admits, the request is scheduled for when the oldest expires. This
-    paces the free-tier Gemini quota (5 requests/min) so a concurrent batch no
-    longer trips 429s by design. `limit <= 0` disables pacing entirely.
+    Reserves a real send instant for each request, first come first served.
+    Reservations are kept in time order, so a new one goes no earlier than the
+    last one already made, and no earlier than one full window after the
+    reservation `limit` places before it. That keeps every rolling window at
+    `limit` sends or fewer, even when many callers are queued at once (each
+    waiter gets its own slot instead of all being released together).
+    `limit <= 0` disables pacing entirely.
     """
 
     def __init__(self, limit: int, window_s: float = 60.0):
         self.limit = limit
         self.window_s = window_s
-        self._deadlines: deque[float] = deque()   # reserved send instants (monotonic)
+        self._deadlines: deque[float] = deque()   # reserved send instants (monotonic), sorted
         self._lock = asyncio.Lock()
 
     def _next_wait(self, now: float) -> float:
-        """Return how long this caller must wait before it may send."""
+        """Reserve the earliest allowed send instant and return how long to wait for it."""
         if self.limit <= 0:
             return 0.0
+        # Sends that left the window no longer count.
         while self._deadlines and self._deadlines[0] <= now - self.window_s:
             self._deadlines.popleft()
-        if len(self._deadlines) < self.limit:
-            self._deadlines.append(now)
-            return 0.0
-        due = self._deadlines[0] + self.window_s
+        due = now
+        if self._deadlines:
+            # Never jump ahead of someone already waiting.
+            due = max(due, self._deadlines[-1])
+        if len(self._deadlines) >= self.limit:
+            # The send `limit` places back must be a full window older than this one.
+            due = max(due, self._deadlines[-self.limit] + self.window_s)
         self._deadlines.append(due)
         return due - now
 
@@ -188,11 +195,13 @@ async def _generate(prompt: str, json_mode: bool = False, temperature: float | N
         models.append(settings.GEMINI_FALLBACK_MODEL)
 
     last_exc: Exception | None = None
-    await (await _get_pace()).acquire()
     async with _get_semaphore():
         for model in models:
             for attempt in range(settings.LLM_MAX_RETRIES + 1):
                 try:
+                    # Every request Google sees counts against its per-minute quota,
+                    # retries and fallback-model attempts included, so each one is paced.
+                    await (await _get_pace()).acquire()
                     stats["requests"] += 1
                     return await _call_model(model, prompt, json_mode, temperature)
                 except Exception as exc:  # SDK raises ClientError / ServerError / network errors

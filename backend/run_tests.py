@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """One-shot test runner for this repo on a machine where the tree sits under OneDrive.
 
-Why: native CPython cannot `import` a module whose source/site-packages path lives
-under `...\\OneDrive\\...` (OSError Errno 22 on cloud-placeholder files). The repo venv
-is broken for the same reason. So this runner:
+Why: when OneDrive "files on demand" leaves source or site-packages files as
+cloud-only placeholders, importing them can fail (OSError Errno 22) or hang, and a
+venv inside the synced folder breaks the same way. So this runner:
 
   1. creates/uses a venv OUTSIDE OneDrive,
   2. pip-installs a loose minimal dep set there (requirements.txt can have pin
@@ -30,7 +30,9 @@ PYTEST_ARGS = sys.argv[1:]
 
 PROJECT = os.path.dirname(os.path.abspath(__file__))          # .../backend
 REPO = os.path.dirname(PROJECT)                        # .../ps4
-BASE_PYTHON = r"C:/Users/aksha/AppData/Local/Programs/Python/Python314/python.exe"
+# The interpreter that runs this script builds the scratch venv (override with
+# TRIPWIRE_BASE_PYTHON). Never hard-code a path: it breaks on other machines.
+BASE_PYTHON = os.environ.get("TRIPWIRE_BASE_PYTHON") or sys.executable
 
 # Loose dep set covering the import chain. requirements.txt resolution is unreliable
 # here (self-conflicting pins), so install these lazily and spread the cost.
@@ -45,7 +47,8 @@ MOD_TO_PKG = {"dotenv": "python-dotenv",
 SCRATCH = os.environ.get("TRIPWIRE_TEST_SCRATCH") or os.path.join(
     tempfile.gettempdir(), "tripwire_tests"
 )
-VENV_PY = os.path.join(SCRATCH, "venv", "Scripts", "python.exe")
+VENV_PY = (os.path.join(SCRATCH, "venv", "Scripts", "python.exe") if os.name == "nt"
+           else os.path.join(SCRATCH, "venv", "bin", "python"))
 
 
 def sh(cmd, **kw):
@@ -81,7 +84,9 @@ def copy_out():
         src = os.path.join(PROJECT, name)
         dst = os.path.join(SCRATCH, name)
         if os.path.isdir(src):
-            shutil.copytree(src, dst, dirs_exist_ok=True,
+            # Start clean so files deleted from the repo don't linger in the copy.
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst,
                             ignore=shutil.ignore_patterns("__pycache__"))
         elif os.path.isfile(src):
             os.makedirs(os.path.dirname(dst) or SCRATCH, exist_ok=True)

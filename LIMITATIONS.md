@@ -47,9 +47,14 @@ Run them from `backend/` (prefix the first two with `MOCK_LLM=1`).
 
 **Consequences.**
 - The default UI flow (generate 6 scenarios, then run them once) needs ~25 calls, more than a free key's whole day.
-- `LLM_MAX_CONCURRENCY=6` / `MAX_CONCURRENT_RUNS=4` default to values that would exceed the free tier's 5/min.
-  A **sliding-window requests-per-minute limiter** (`LLM_MAX_REQUESTS_PER_MINUTE`, default 30) now paces sends
-  so a burst cannot trip 429 by design — set it to `5` on a free key.
+- `LLM_MAX_CONCURRENCY=6` / `MAX_CONCURRENT_RUNS=4` would exceed the free tier's 5/min on their own.
+  A **sliding-window requests-per-minute limiter** (`LLM_MAX_REQUESTS_PER_MINUTE`) now keeps every rolling minute at
+  or under the configured rate, retries and fallback-model calls included. It only protects you if it matches your
+  key: the code default is 30 (a paid key); `.env.sample` sets 5 for the free tier. Verified with
+  `test_sliding_window_limiter_with_many_waiters`: 20 requests in a 3-second burst at 5/min go out at most 5 per
+  minute (a first version released every queued request at once: 19 in one minute).
+- The limiter does **not** help with the **20 requests/day** cap: at 5/min a free key's daily quota is used up in
+  about 4 minutes, and later calls still fail with 429 until the reset.
 - Retries now honour Google's `RetryInfo` / `Retry-After` delay (e.g. "retry in 7.9 s") instead of a fixed
   1 s, 2 s, 4 s backoff that ignored it.
 - The public demo shares one key, so a handful of visitors can exhaust the day's quota for everyone.
@@ -156,7 +161,7 @@ accuracy estimate on real traffic.
 
 | Limitation | Fix |
 |---|---|
-| Quota: 5/min, 20/day | **Done:** sliding-window requests-per-minute limiter + honour `RetryInfo`. Remaining: multi-provider support (OpenAI-compatible / Ollama), record-and-replay cache |
+| Quota: 5/min, 20/day | **Per-minute part done:** sliding-window limiter (retries included) + honour `RetryInfo`. **Still open:** the 20/day cap — multi-provider support (OpenAI-compatible / Ollama), record-and-replay cache |
 | ~~Errors scored as failures~~ | **Done:** errored runs/probes are excluded and reported separately |
 | Statistical noise | Show Wilson intervals; significance test for the version diff; suggest the trial count needed |
 | Keyword detectors | Use the LLM judge by default with the heuristic as a cross-check; label ~100 traces by hand and publish precision/recall |
