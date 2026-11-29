@@ -33,6 +33,11 @@ class Settings:
     LLM_MAX_CONCURRENCY: int = _env_int("LLM_MAX_CONCURRENCY", 6)
     # Retries (with exponential backoff) on 429 / 5xx.
     LLM_MAX_RETRIES: int = _env_int("LLM_MAX_RETRIES", 3)
+    # Requests-per-minute pace that no more than `LLM_MAX_REQUESTS_PER_MINUTE`
+    # calls start in any rolling 60-second window (a sliding window, not a
+    # concurrency cap). Set this to your Gemini model's per-minute rate — e.g. 5
+    # on the free tier, typically 30 on a paid key. 0 disables pacing.
+    LLM_MAX_REQUESTS_PER_MINUTE: int = _env_int("LLM_MAX_REQUESTS_PER_MINUTE", 30)
     # Deterministic offline LLM — no API key needed. For demos, CI and tests.
     MOCK_LLM: bool = _env_bool("MOCK_LLM", False)
     # Mock only: fraction of calls that fail with a simulated 429, to test how

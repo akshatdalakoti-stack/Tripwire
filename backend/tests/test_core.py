@@ -283,3 +283,57 @@ def test_two_proportion_p_value():
     assert two_proportion_p_value(29, 30, 25, 30) > 0.05       # 97% vs 83% on 30 runs: noise
     assert two_proportion_p_value(290, 300, 250, 300) < 0.001  # same rates on 300 runs: real
     assert two_proportion_p_value(1, 0, 1, 1) is None
+
+
+def test_sliding_window_limiter_enforces_rate():
+    from app.utils.gemini_client import SlidingWindowLimiter
+
+    limiter = SlidingWindowLimiter(limit=2, window_s=60.0)
+    # First two calls admitted instantly.
+    assert limiter._next_wait(0.0) == 0.0
+    assert limiter._next_wait(1.0) == 0.0
+    # Window full (deadlines 0, 1): the next caller is scheduled for
+    # oldest + 60 = 60, i.e. must wait until t=60.
+    assert limiter._next_wait(2.0) == 58.0
+    # The reserved slot lands at 60.
+    assert limiter._deadlines[-1] == 60.0
+    # Once t >= 60 the first two admits have rolled out of the window, so a
+    # slot frees immediately at t=62.
+    assert limiter._next_wait(62.0) == 0.0
+
+
+def test_sliding_window_limiter_disabled():
+    from app.utils.gemini_client import SlidingWindowLimiter
+
+    limiter = SlidingWindowLimiter(limit=0)
+    assert limiter._next_wait(0.0) == 0.0
+    assert limiter._next_wait(0.0) == 0.0
+    assert limiter._next_wait(0.0) == 0.0
+
+
+def test_retry_after_parses_header_and_text():
+    from app.utils.gemini_client import _retry_after
+
+    class FakeResponse:
+        def __init__(self, headers):
+            self.headers = headers
+
+    class FakeExc(Exception):
+        def __init__(self, response=None, message=""):
+            super().__init__(message)
+            self.response = response
+            self.message = message
+
+    # Retry-After header wins.
+    exc = FakeExc(response=FakeResponse(headers={"Retry-After": "7.9"}))
+    assert _retry_after(exc) == 7.9
+    # No header, but the error text carries "retry in Xs".
+    exc = FakeExc(message="RESOURCE_EXHAUSTED ... please retry in 7.9s")
+    assert _retry_after(exc) == 7.9
+    # Header beats the text when both are present.
+    exc = FakeExc(response=FakeResponse(headers={"Retry-After": "3"}),
+                  message="please retry in 7.9s")
+    assert _retry_after(exc) == 3.0
+    # An unrelated error has no hint.
+    exc = FakeExc(message="internal server error")
+    assert _retry_after(exc) is None

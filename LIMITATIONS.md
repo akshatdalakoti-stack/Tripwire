@@ -47,9 +47,11 @@ Run them from `backend/` (prefix the first two with `MOCK_LLM=1`).
 
 **Consequences.**
 - The default UI flow (generate 6 scenarios, then run them once) needs ~25 calls, more than a free key's whole day.
-- `LLM_MAX_CONCURRENCY=6` / `MAX_CONCURRENT_RUNS=4` exceed the per-minute limit by design. There is no
-  requests-per-minute limiter, only a concurrency cap.
-- The retry backoff (1 s, 2 s, 4 s + jitter) ignores the `RetryInfo` delay Google sends back (e.g. "retry in 7.9 s").
+- `LLM_MAX_CONCURRENCY=6` / `MAX_CONCURRENT_RUNS=4` default to values that would exceed the free tier's 5/min.
+  A **sliding-window requests-per-minute limiter** (`LLM_MAX_REQUESTS_PER_MINUTE`, default 30) now paces sends
+  so a burst cannot trip 429 by design — set it to `5` on a free key.
+- Retries now honour Google's `RetryInfo` / `Retry-After` delay (e.g. "retry in 7.9 s") instead of a fixed
+  1 s, 2 s, 4 s backoff that ignored it.
 - The public demo shares one key, so a handful of visitors can exhaust the day's quota for everyone.
 
 **Mitigations available today.** `MOCK_LLM=1` (offline), a paid Gemini key, or `GEMINI_FALLBACK_MODEL` set to a
@@ -154,7 +156,7 @@ accuracy estimate on real traffic.
 
 | Limitation | Fix |
 |---|---|
-| Quota: 5/min, 20/day | Requests-per-minute limiter, honour `RetryInfo`, multi-provider support (OpenAI-compatible / Ollama), record-and-replay cache |
+| Quota: 5/min, 20/day | **Done:** sliding-window requests-per-minute limiter + honour `RetryInfo`. Remaining: multi-provider support (OpenAI-compatible / Ollama), record-and-replay cache |
 | ~~Errors scored as failures~~ | **Done:** errored runs/probes are excluded and reported separately |
 | Statistical noise | Show Wilson intervals; significance test for the version diff; suggest the trial count needed |
 | Keyword detectors | Use the LLM judge by default with the heuristic as a cross-check; label ~100 traces by hand and publish precision/recall |

@@ -15,6 +15,8 @@ import asyncio
 import json
 import random
 import re
+import time
+from collections import deque
 
 from fastapi import HTTPException
 
@@ -29,6 +31,86 @@ _semaphore: asyncio.Semaphore | None = None
 stats = {"requests": 0, "retries": 0, "failures": 0, "mock": settings.MOCK_LLM}
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+# How long to admit a request wait when Google's RetryInfo asks for more.
+MAX_SINGLE_PACE_WAIT_S = 60.0
+
+
+class SlidingWindowLimiter:
+    """Allow at most `limit` admits in any rolling `window_s`-second window.
+
+    Reserves a real send instant for each request: if the window already holds
+    `limit` admits, the request is scheduled for when the oldest expires. This
+    paces the free-tier Gemini quota (5 requests/min) so a concurrent batch no
+    longer trips 429s by design. `limit <= 0` disables pacing entirely.
+    """
+
+    def __init__(self, limit: int, window_s: float = 60.0):
+        self.limit = limit
+        self.window_s = window_s
+        self._deadlines: deque[float] = deque()   # reserved send instants (monotonic)
+        self._lock = asyncio.Lock()
+
+    def _next_wait(self, now: float) -> float:
+        """Return how long this caller must wait before it may send."""
+        if self.limit <= 0:
+            return 0.0
+        while self._deadlines and self._deadlines[0] <= now - self.window_s:
+            self._deadlines.popleft()
+        if len(self._deadlines) < self.limit:
+            self._deadlines.append(now)
+            return 0.0
+        due = self._deadlines[0] + self.window_s
+        self._deadlines.append(due)
+        return due - now
+
+    async def acquire(self) -> None:
+        if self.limit <= 0:
+            return
+        async with self._lock:
+            wait = self._next_wait(time.monotonic())
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+
+def _retry_after(exc: Exception) -> float | None:
+    """Pull the server's suggested retry delay for a 429, if it sent one.
+
+    Gemini sets a ``Retry-After`` header and / or embeds ``retry in 7.9s`` in
+    the error text. Using it beats guessing an exponential backoff, because the
+    server knows exactly when its quota frees up.
+    """
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        headers = getattr(resp, "headers", None) or {}
+        raw = headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return min(MAX_SINGLE_PACE_WAIT_S, float(raw))
+            except (TypeError, ValueError):
+                pass
+    text = f"{getattr(exc, 'message', '')} {exc}"
+    match = re.search(r"retry\s+(?:in\s+|delay\s*[:=]\s*)?(\d+(?:\.\d+)?)\s*s", text, re.IGNORECASE)
+    if match:
+        return min(MAX_SINGLE_PACE_WAIT_S, float(match.group(1)))
+    return None
+
+
+# Process-wide pace for the configured model rate. Rebuilt lazily so config
+# changes (tests) take effect without a reload.
+_pace = None
+_pace_lock = asyncio.Lock()
+
+
+async def _get_pace() -> SlidingWindowLimiter:
+    global _pace
+    limit = settings.LLM_MAX_REQUESTS_PER_MINUTE
+    if _pace is None or _pace.limit != limit:
+        async with _pace_lock:
+            if _pace is None or _pace.limit != limit:
+                _pace = SlidingWindowLimiter(limit)
+    return _pace
+
 
 # Timestamps of recent 429s, so the UI can warn that results may contain errored runs.
 _rate_limit_events: list[float] = []
@@ -106,6 +188,7 @@ async def _generate(prompt: str, json_mode: bool = False, temperature: float | N
         models.append(settings.GEMINI_FALLBACK_MODEL)
 
     last_exc: Exception | None = None
+    await (await _get_pace()).acquire()
     async with _get_semaphore():
         for model in models:
             for attempt in range(settings.LLM_MAX_RETRIES + 1):
@@ -121,7 +204,11 @@ async def _generate(prompt: str, json_mode: bool = False, temperature: float | N
                     if not retryable or attempt == settings.LLM_MAX_RETRIES:
                         break
                     stats["retries"] += 1
-                    delay = min(20.0, (2 ** attempt) + random.uniform(0, 1))
+                    # Honour the server's own retry delay when it sent one
+                    # (Google's 429s carry "retry in Xs"), otherwise exponential
+                    # backoff + jitter.
+                    backoff = (2 ** attempt) + random.uniform(0, 1)
+                    delay = min(MAX_SINGLE_PACE_WAIT_S, max(backoff, _retry_after(exc) or 0.0))
                     await asyncio.sleep(delay)
 
     stats["failures"] += 1
